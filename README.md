@@ -50,3 +50,11 @@ This project reads real-time telemetry data from an **Eastman Smart Max 6100 Inv
 
 4. **Verify:**
    Open the Serial Monitor at `115200` baud to see the decoded frames, or visit the IP address printed in the console (e.g. `http://<ESP_IP_ADDRESS>/telemetry`).
+
+## Security & Sensitive Information Note
+
+> [!CAUTION]
+> **Do not commit sensitive information!**
+> Never commit API keys, WiFi credentials, Firebase tokens, private keys, or passwords.
+> Ensure `include/secrets.h` and any environment configurations remain in `.gitignore` and are excluded from git commits and pull requests.
+

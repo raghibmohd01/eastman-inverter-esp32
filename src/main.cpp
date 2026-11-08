@@ -11,17 +11,20 @@
 #define LOG_PRINTF(fmt, ...) { Serial.printf(fmt, ##__VA_ARGS__); TelnetStream.printf(fmt, ##__VA_ARGS__); }
 
 #include "secrets.h"
+#include "controls.h"
 
 #include "addons/RTDBHelper.h"
 #include "addons/TokenHelper.h"
 #include <Firebase_ESP_Client.h>
 
 FirebaseData fbdo;
+FirebaseData fbdoCmd;
 FirebaseAuth auth;
 FirebaseConfig config;
 unsigned long lastFirebaseUpdate = 0;
 
 AsyncWebServer server(80);
+ControlsController controls;
 
 #define RXD2 27
 #define TXD2 26
@@ -83,10 +86,22 @@ void handleTelemetry(AsyncWebServerRequest *request) {
   data["acOutputFrequency"] = telemetry.acOutputFrequency;
   data["loadPercentage"] = telemetry.loadPercentage;
   data["pvEnergy"] = telemetry.pvEnergy;
+  data["socket1State"] = controls.getState().s1_actual_state;
+  data["socket2State"] = controls.getState().s2_actual_state;
   data["lastUpdateMs"] =
       millis() -
       telemetry.lastUpdateTime; // Or actual timestamp if NTP is configured
 
+  AsyncResponseStream *response = request->beginResponseStream("application/json");
+  serializeJson(doc, *response);
+  request->send(response);
+}
+
+void handleGetControls(AsyncWebServerRequest *request) {
+  lastActivityTime = millis();
+  JsonDocument doc;
+  JsonObject root = doc.to<JsonObject>();
+  controls.serializeState(root);
   AsyncResponseStream *response = request->beginResponseStream("application/json");
   serializeJson(doc, *response);
   request->send(response);
@@ -114,23 +129,72 @@ void parseEastmanFrame() {
   // buffer[24..25] = PV Energy High
 
   float battV = ((buffer[2] << 8) | buffer[3]) / 100.0;
+  float battA = ((buffer[4] << 8) | buffer[5]) / 10.0;
+  float pvV = (float)((buffer[6] << 8) | buffer[7]);
+  float pvA = ((buffer[8] << 8) | buffer[9]) / 10.0;
+  float pvW = (float)((buffer[10] << 8) | buffer[11]);
+  float acInV = (float)((buffer[12] << 8) | buffer[13]);
+  float acInF = ((buffer[14] << 8) | buffer[15]) / 10.0;
+  float acOutV = (float)((buffer[16] << 8) | buffer[17]);
+  float acOutF = ((buffer[18] << 8) | buffer[19]) / 10.0;
+  float loadPct = (float)((buffer[20] << 8) | buffer[21]);
+  float pvE = (float)((buffer[22] << 8) | buffer[23]);
 
-  // Sanity check for valid Eastman 24V or 48V solar PCU (18V to 75V)
-  if (battV < 18.0 || battV > 75.0) {
+  // Robust multi-field sanity checks to prevent frame misalignment artifacts
+  // 1. Battery voltage must be within reasonable 24V or 48V PCU operating window
+  if (battV < 18.0f || battV > 75.0f) {
+    return;
+  }
+
+  // 2. Load Percentage cannot exceed 150% (hardware trips above ~120-130%)
+  if (loadPct < 0.0f || loadPct > 150.0f) {
+    LOG_PRINTF("[Eastman] Rejected invalid frame with impossible load: %.1f%%\n", loadPct);
+    return;
+  }
+
+  // 3. AC Output Voltage check: 0V standby or 160V-280V operational
+  // Any reading between 1V and 159V is physically impossible and indicates frame misalignment!
+  if (acOutV > 0.0f && acOutV < 160.0f) {
+    LOG_PRINTF("[Eastman] Rejected corrupt frame with impossible AC output voltage: %.1fV\n", acOutV);
+    return;
+  }
+  if (acOutV > 280.0f) {
+    LOG_PRINTF("[Eastman] Rejected corrupt frame with AC output overvoltage: %.1fV\n", acOutV);
+    return;
+  }
+
+  // 4. Inverter Load Consistency: House load cannot exist if AC output voltage is 0
+  if (loadPct > 10.0f && acOutV < 160.0f) {
+    LOG_PRINTF("[Eastman] Rejected inconsistent frame (Load %.1f%% with AC Out %.1fV)\n", loadPct, acOutV);
+    return;
+  }
+
+  // 5. AC Output Frequency check (0Hz standby or 45Hz-65Hz operational)
+  if (acOutF < 0.0f || (acOutF > 0.0f && acOutF < 40.0f) || acOutF > 65.0f) {
+    return;
+  }
+
+  // 6. Battery Current check (max ~150A)
+  if (battA < 0.0f || battA > 200.0f) {
+    return;
+  }
+
+  // 7. Solar PV Power check (max 8000W)
+  if (pvW < 0.0f || pvW > 8500.0f) {
     return;
   }
 
   telemetry.batteryVoltage = battV;
-  telemetry.batteryCurrent = ((buffer[4] << 8) | buffer[5]) / 10.0;
-  telemetry.pvVoltage = (float)((buffer[6] << 8) | buffer[7]);
-  telemetry.pvCurrent = ((buffer[8] << 8) | buffer[9]) / 10.0;
-  telemetry.pvPower = (float)((buffer[10] << 8) | buffer[11]);
-  telemetry.acInputVoltage = (float)((buffer[12] << 8) | buffer[13]);
-  telemetry.acInputFrequency = ((buffer[14] << 8) | buffer[15]) / 10.0;
-  telemetry.acOutputVoltage = (float)((buffer[16] << 8) | buffer[17]);
-  telemetry.acOutputFrequency = ((buffer[18] << 8) | buffer[19]) / 10.0;
-  telemetry.loadPercentage = (float)((buffer[20] << 8) | buffer[21]);
-  telemetry.pvEnergy = (float)((buffer[22] << 8) | buffer[23]);
+  telemetry.batteryCurrent = battA;
+  telemetry.pvVoltage = pvV;
+  telemetry.pvCurrent = pvA;
+  telemetry.pvPower = pvW;
+  telemetry.acInputVoltage = acInV;
+  telemetry.acInputFrequency = acInF;
+  telemetry.acOutputVoltage = acOutV;
+  telemetry.acOutputFrequency = acOutF;
+  telemetry.loadPercentage = loadPct;
+  telemetry.pvEnergy = pvE;
   telemetry.lastUpdateTime = millis();
 
   String hexDump = "";
@@ -171,10 +235,17 @@ void parseEastmanFrame() {
 void setup() {
   Serial.begin(115200);
 
+  // Initialize relay outputs immediately to LOW before any peripheral boots
+  controls.init();
+
   // Official Eastman Smart Max 6100 Docklight baud rate is 115200, 8-N-1!
   pinMode(TXD2, OUTPUT);
   digitalWrite(TXD2, HIGH);
+  Serial2.setRxBufferSize(2048); // Expand hardware FIFO to 2KB to prevent drops during network operations
   Serial2.begin(115200, SERIAL_8N1, RXD2, TXD2);
+  while (Serial2.available()) {
+    Serial2.read(); // Flush any startup garbage
+  }
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
@@ -224,6 +295,36 @@ void setup() {
   Firebase.reconnectWiFi(true);
 
   server.on("/telemetry", HTTP_GET, handleTelemetry);
+  server.on("/controls", HTTP_GET, handleGetControls);
+  server.on(
+      "/controls", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL,
+      [](AsyncWebServerRequest *request, uint8_t *data, size_t len,
+         size_t index, size_t total) {
+        lastActivityTime = millis();
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, data, len);
+        if (!err) {
+          if (doc["socket"].is<int>()) {
+            int sock = doc["socket"].as<int>();
+            String mode = doc["mode"] | "AUTO";
+            bool state = doc["state"] | false;
+            controls.handleCommand(sock, mode, state);
+          }
+          if (doc["config"].is<JsonObject>()) {
+            JsonObject cfg = doc["config"].as<JsonObject>();
+            controls.updateConfig(cfg);
+          }
+          JsonDocument respDoc;
+          JsonObject root = respDoc.to<JsonObject>();
+          controls.serializeState(root);
+          AsyncResponseStream *response =
+              request->beginResponseStream("application/json");
+          serializeJson(respDoc, *response);
+          request->send(response);
+        } else {
+          request->send(400, "application/json", "{\"error\":\"invalid json\"}");
+        }
+      });
   server.begin();
   Serial.println("Web server started at http://" + WiFi.localIP().toString() +
                  "/telemetry");
@@ -238,11 +339,14 @@ void loop() {
     ESP.restart();
   }
 
+  bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
+  controls.update(telemetry.pvPower, telemetry.loadPercentage,
+                  telemetry.batteryVoltage, isFresh);
+
   // Blink blue LED every 30 seconds if all systems are nominal (WiFi, Firebase, and Inverter data)
   static unsigned long lastBlinkTime = 0;
   if (millis() - lastBlinkTime > 30000) {
     lastBlinkTime = millis();
-    bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
     if (isFresh && WiFi.status() == WL_CONNECTED && Firebase.ready()) {
       digitalWrite(LED_PIN, HIGH);
       delay(50);
@@ -255,7 +359,6 @@ void loop() {
   if (Firebase.ready() &&
       (millis() - lastFirebaseUpdate > 2500)) { // 2.5 seconds interval
     lastFirebaseUpdate = millis();
-    bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
 
     FirebaseJson json;
     json.set("status", isFresh ? "online" : "stale");
@@ -271,6 +374,8 @@ void loop() {
     json.set("data/acOutputFrequency", telemetry.acOutputFrequency);
     json.set("data/loadPercentage", telemetry.loadPercentage);
     json.set("data/pvEnergy", telemetry.pvEnergy);
+    json.set("data/socket1State", controls.getState().s1_actual_state);
+    json.set("data/socket2State", controls.getState().s2_actual_state);
     json.set("data/lastUpdateMs", millis() - telemetry.lastUpdateTime);
 
     if (Firebase.RTDB.setJSON(&fbdo, "/telemetry/live", &json)) {
@@ -278,13 +383,68 @@ void loop() {
     } else {
       LOG_PRINTF("[Firebase] Push failed: %s\n", fbdo.errorReason().c_str());
     }
+
+    // Push controls state to /controls/state
+    FirebaseJson ctrlJson;
+    ctrlJson.set("socket1/state", controls.getState().s1_actual_state);
+    ctrlJson.set("socket1/mode",
+                 (controls.getConfig().s1_mode == MODE_MANUAL) ? "MANUAL"
+                                                               : "AUTO");
+    ctrlJson.set("socket1/reason", controls.getState().s1_reason);
+    ctrlJson.set("socket1/cooldown_remaining_sec",
+                 controls.getState().s1_cooldown_remaining_sec);
+
+    ctrlJson.set("socket2/state", controls.getState().s2_actual_state);
+    ctrlJson.set("socket2/mode",
+                 (controls.getConfig().s2_mode == MODE_MANUAL) ? "MANUAL"
+                                                               : "AUTO");
+    ctrlJson.set("socket2/reason", controls.getState().s2_reason);
+    ctrlJson.set("socket2/sunset_minutes",
+                 controls.getState().s2_sunset_minutes);
+
+    time_t nowTs;
+    time(&nowTs);
+    ctrlJson.set("last_updated", (long)nowTs);
+    Firebase.RTDB.setJSON(&fbdo, "/controls/state", &ctrlJson);
+  }
+
+  // Check for incoming App commands via Firebase
+  static unsigned long lastCmdCheck = 0;
+  if (Firebase.ready() && (millis() - lastCmdCheck > 2500)) {
+    lastCmdCheck = millis();
+    if (Firebase.RTDB.getJSON(&fbdoCmd, "/controls/commands")) {
+      if (fbdoCmd.dataType() == "json") {
+        FirebaseJson &cmdJson = fbdoCmd.jsonObject();
+        FirebaseJsonData result;
+        cmdJson.get(result, "pending");
+        if (result.success && result.to<bool>() == true) {
+          int socket = 1;
+          String mode = "AUTO";
+          bool targetState = false;
+
+          cmdJson.get(result, "socket");
+          if (result.success) socket = result.to<int>();
+          cmdJson.get(result, "mode");
+          if (result.success) mode = result.to<String>();
+          cmdJson.get(result, "state");
+          if (result.success) targetState = result.to<bool>();
+
+          controls.handleCommand(socket, mode, targetState);
+
+          Firebase.RTDB.setBool(&fbdoCmd, "/controls/commands/pending", false);
+          LOG_PRINTF("[COMMAND] Processed Socket %d: mode=%s, state=%d\n",
+                     socket, mode.c_str(), targetState);
+        }
+      }
+    }
   }
 
   // --- Historical Data Logging (30-day circular buffer) ---
-  static unsigned long lastHistoryUpdate = 0;
-  if (Firebase.ready() && (millis() - lastHistoryUpdate > 300000 || lastHistoryUpdate == 0)) {
+  static unsigned long lastHistoryUpdate = millis(); // Start timer now, don't push on boot
+  
+  if (Firebase.ready() && (millis() - lastHistoryUpdate > 300000)) {
     // Only attempt to push if we have fresh telemetry data
-    if (millis() - telemetry.lastUpdateTime < 10000) {
+    if (millis() - telemetry.lastUpdateTime < 10000 && historySampleCount > 0) {
       struct tm timeinfo;
       if (getLocalTime(&timeinfo, 10)) { // Don't block for long
         lastHistoryUpdate = millis();
@@ -320,12 +480,10 @@ void loop() {
           LOG_PRINTF("[History] Failed to push to %s: %s\n", path, fbdo.errorReason().c_str());
         }
       }
-    } else if (lastHistoryUpdate == 0) {
-      // If we don't have fresh data yet, don't set lastHistoryUpdate so we can try again soon
     } else {
       // We have no fresh data, but we already successfully ran before. We'll wait another 5 mins.
       lastHistoryUpdate = millis();
-      LOG_PRINTLN("[History] Skipping push: Telemetry data is stale.");
+      LOG_PRINTLN("[History] Skipping push: Telemetry data is stale or empty.");
     }
   }
 

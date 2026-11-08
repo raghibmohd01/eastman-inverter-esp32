@@ -7,8 +7,15 @@
 venv/
 env/
 
-# Hidden Credentials
+# Hidden Credentials & Secrets
 include/secrets.h
+secrets.*
+*.env
+*.env.*
+*.key
+*.pem
+*.cert
+
 
 # OS Generated
 .DS_Store
