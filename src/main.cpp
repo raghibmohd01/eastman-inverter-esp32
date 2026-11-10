@@ -107,6 +107,55 @@ void handleGetControls(AsyncWebServerRequest *request) {
   request->send(response);
 }
 
+void pushControlsStateToFirebase(bool force = false) {
+  if (!Firebase.ready()) return;
+
+  static bool lastS1State = false;
+  static int lastS1Mode = -1;
+  static bool lastS2State = false;
+  static int lastS2Mode = -1;
+  static unsigned long lastPush = 0;
+
+  bool s1State = controls.getState().s1_actual_state;
+  int s1Mode = controls.getConfig().s1_mode;
+  bool s2State = controls.getState().s2_actual_state;
+  int s2Mode = controls.getConfig().s2_mode;
+
+  bool stateChanged = (s1State != lastS1State || s1Mode != lastS1Mode ||
+                       s2State != lastS2State || s2Mode != lastS2Mode);
+
+  // Push only when state/mode changed, on command confirmation (force), or every 30s heartbeat
+  // This drastically cuts down Firebase writes by >90% compared to unconditional 2.5s spam
+  if (force || stateChanged || (millis() - lastPush > 30000) || lastPush == 0) {
+    lastPush = millis();
+    lastS1State = s1State;
+    lastS1Mode = s1Mode;
+    lastS2State = s2State;
+    lastS2Mode = s2Mode;
+
+    FirebaseJson ctrlJson;
+    ctrlJson.set("socket1/state", s1State);
+    ctrlJson.set("socket1/mode", (s1Mode == MODE_MANUAL) ? "MANUAL" : "AUTO");
+    ctrlJson.set("socket1/reason", controls.getState().s1_reason);
+    ctrlJson.set("socket1/cooldown_remaining_sec", controls.getState().s1_cooldown_remaining_sec);
+
+    ctrlJson.set("socket2/state", s2State);
+    ctrlJson.set("socket2/mode", (s2Mode == MODE_MANUAL) ? "MANUAL" : "AUTO");
+    ctrlJson.set("socket2/reason", controls.getState().s2_reason);
+    ctrlJson.set("socket2/sunset_minutes", controls.getState().s2_sunset_minutes);
+
+    time_t nowTs;
+    time(&nowTs);
+    ctrlJson.set("last_updated", (long)nowTs);
+
+    if (Firebase.RTDB.setJSON(&fbdo, "/telemetry/controls/state", &ctrlJson)) {
+      LOG_PRINTLN("[Firebase] Controls state pushed to /telemetry/controls/state");
+    } else {
+      LOG_PRINTF("[Firebase] Controls state push failed: %s\n", fbdo.errorReason().c_str());
+    }
+  }
+}
+
 // History Averaging Accumulators
 float sumPvPower = 0;
 float sumLoadPercentage = 0;
@@ -384,35 +433,16 @@ void loop() {
       LOG_PRINTF("[Firebase] Push failed: %s\n", fbdo.errorReason().c_str());
     }
 
-    // Push controls state to /controls/state
-    FirebaseJson ctrlJson;
-    ctrlJson.set("socket1/state", controls.getState().s1_actual_state);
-    ctrlJson.set("socket1/mode",
-                 (controls.getConfig().s1_mode == MODE_MANUAL) ? "MANUAL"
-                                                               : "AUTO");
-    ctrlJson.set("socket1/reason", controls.getState().s1_reason);
-    ctrlJson.set("socket1/cooldown_remaining_sec",
-                 controls.getState().s1_cooldown_remaining_sec);
-
-    ctrlJson.set("socket2/state", controls.getState().s2_actual_state);
-    ctrlJson.set("socket2/mode",
-                 (controls.getConfig().s2_mode == MODE_MANUAL) ? "MANUAL"
-                                                               : "AUTO");
-    ctrlJson.set("socket2/reason", controls.getState().s2_reason);
-    ctrlJson.set("socket2/sunset_minutes",
-                 controls.getState().s2_sunset_minutes);
-
-    time_t nowTs;
-    time(&nowTs);
-    ctrlJson.set("last_updated", (long)nowTs);
-    Firebase.RTDB.setJSON(&fbdo, "/controls/state", &ctrlJson);
+    // Push controls state to /telemetry/controls/state (smart filter: on change or 30s heartbeat)
+    // Slashes write counts by >90% without losing instant reactivity
+    pushControlsStateToFirebase(false);
   }
 
-  // Check for incoming App commands via Firebase
+  // Check for incoming App commands via Firebase under /telemetry/controls/commands
   static unsigned long lastCmdCheck = 0;
   if (Firebase.ready() && (millis() - lastCmdCheck > 2500)) {
     lastCmdCheck = millis();
-    if (Firebase.RTDB.getJSON(&fbdoCmd, "/controls/commands")) {
+    if (Firebase.RTDB.getJSON(&fbdoCmd, "/telemetry/controls/commands")) {
       if (fbdoCmd.dataType() == "json") {
         FirebaseJson &cmdJson = fbdoCmd.jsonObject();
         FirebaseJsonData result;
@@ -431,9 +461,31 @@ void loop() {
 
           controls.handleCommand(socket, mode, targetState);
 
-          Firebase.RTDB.setBool(&fbdoCmd, "/controls/commands/pending", false);
+          Firebase.RTDB.setBool(&fbdoCmd, "/telemetry/controls/commands/pending", false);
           LOG_PRINTF("[COMMAND] Processed Socket %d: mode=%s, state=%d\n",
                      socket, mode.c_str(), targetState);
+
+          // Immediately push updated state so mobile app gets instant response!
+          pushControlsStateToFirebase(true);
+        }
+      }
+    }
+  }
+
+  // Sync automation threshold config from Firebase every 60 seconds (1 read / min)
+  static unsigned long lastConfigCheck = 0;
+  if (Firebase.ready() && (millis() - lastConfigCheck > 60000)) {
+    lastConfigCheck = millis();
+    if (Firebase.RTDB.getJSON(&fbdoCmd, "/telemetry/controls/config")) {
+      if (fbdoCmd.dataType() == "json") {
+        FirebaseJson &cfgJson = fbdoCmd.jsonObject();
+        String cfgStr;
+        cfgJson.toString(cfgStr, false);
+        JsonDocument doc;
+        DeserializationError err = deserializeJson(doc, cfgStr);
+        if (!err && doc.is<JsonObject>()) {
+          JsonObject obj = doc.as<JsonObject>();
+          controls.updateConfig(obj);
         }
       }
     }
