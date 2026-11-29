@@ -390,7 +390,7 @@ void loop() {
 
   bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
   controls.update(telemetry.pvPower, telemetry.loadPercentage,
-                  telemetry.batteryVoltage, isFresh);
+                  telemetry.batteryVoltage, isFresh, telemetry.acInputVoltage);
 
   // Blink blue LED every 30 seconds if all systems are nominal (WiFi, Firebase, and Inverter data)
   static unsigned long lastBlinkTime = 0;

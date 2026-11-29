@@ -8,8 +8,11 @@
 #include <math.h>
 
 // Safe GPIO Pins on ESP32 DevKit V1 (No boot strapping conflicts)
-#define RELAY_GEYSER_PIN 18
-#define RELAY_LIGHT_PIN  19
+// Swapped to match physical socket configuration:
+// Physical Light socket (GPIO 19) is connected to Geyser
+// Physical Geyser socket (GPIO 18) is connected to Outdoor Light
+#define RELAY_GEYSER_PIN 19
+#define RELAY_LIGHT_PIN  18
 
 enum SocketMode {
   MODE_MANUAL = 0,
@@ -26,6 +29,9 @@ struct SocketConfig {
   float s1_soc_min_pct;     // default 80.0 %
   float s1_soc_cutoff_pct;  // default 70.0 %
   int s1_cooldown_sec;      // default 180 s
+  bool s1_allow_battery_surplus;       // default true (allow heating on full battery)
+  float s1_battery_surplus_min_soc;    // default 92.0 % (turn on when battery >= 92%)
+  float s1_battery_surplus_cutoff_soc; // default 85.0 % (safe reserve floor)
 
   // Socket 2: Light
   int s2_mode;              // 0 = MANUAL, 1 = AUTO
@@ -42,6 +48,7 @@ struct SocketRuntimeState {
   unsigned long s1_last_turn_on_ms;
   unsigned long s1_last_turn_off_ms;
   unsigned long s1_low_pv_start_ms;
+  unsigned long s1_low_soc_start_ms;
   int s1_cooldown_remaining_sec;
 
   bool s2_actual_state;
@@ -58,6 +65,12 @@ private:
   Preferences prefs;
   SocketConfig config;
   SocketRuntimeState state;
+
+  float _restingBaselineSoc = 80.0f;
+  float _activeSoc = 80.0f;
+  unsigned long _lastHeavyLoadMs = 0;
+  unsigned long _lastSocUpdateMs = 0;
+  bool _socInitialized = false;
 
 public:
   ControlsController() {}
@@ -78,6 +91,7 @@ public:
     state.s1_last_turn_on_ms = 0;
     state.s1_last_turn_off_ms = 0;
     state.s1_low_pv_start_ms = 0;
+    state.s1_low_soc_start_ms = 0;
     state.s1_cooldown_remaining_sec = 0;
     state.last_relay_switch_ms = 0;
     state.s1_reason = "Booting...";
@@ -97,6 +111,9 @@ public:
     config.s1_soc_min_pct = prefs.getFloat("s1_socmin", 80.0f);
     config.s1_soc_cutoff_pct = prefs.getFloat("s1_soccut", 70.0f);
     config.s1_cooldown_sec = prefs.getInt("s1_cd", 180);
+    config.s1_allow_battery_surplus = prefs.getBool("s1_surplus", true);
+    config.s1_battery_surplus_min_soc = prefs.getFloat("s1_s_soc", 92.0f);
+    config.s1_battery_surplus_cutoff_soc = prefs.getFloat("s1_s_cut", 85.0f);
 
     config.s2_mode = prefs.getInt("s2_mode", MODE_AUTO);
     config.s2_manual_state = prefs.getBool("s2_m_state", false);
@@ -117,6 +134,9 @@ public:
     prefs.putFloat("s1_socmin", config.s1_soc_min_pct);
     prefs.putFloat("s1_soccut", config.s1_soc_cutoff_pct);
     prefs.putInt("s1_cd", config.s1_cooldown_sec);
+    prefs.putBool("s1_surplus", config.s1_allow_battery_surplus);
+    prefs.putFloat("s1_s_soc", config.s1_battery_surplus_min_soc);
+    prefs.putFloat("s1_s_cut", config.s1_battery_surplus_cutoff_soc);
 
     prefs.putInt("s2_mode", config.s2_mode);
     prefs.putBool("s2_m_state", config.s2_manual_state);
@@ -147,6 +167,21 @@ public:
     return 0.0f;
   }
 
+  // Load-compensated voltage to cancel internal resistance sag under heavy loads (e.g. submersible pump, geyser)
+  // Calibrated R = 0.055 Ohms (4x tubular batteries + cabling loop, Delta V = ~3.0V at ~55A)
+  static float getCompensatedVoltage(float battV, float loadPct, float pvW, float acInV = 0.0f) {
+    if (battV <= 0.0f) return 0.0f;
+    if (battV <= 42.0f) return battV; // Preserves real low-voltage cutoff alert
+    if (acInV > 50.0f) return battV; // On-grid: battery is not bearing inverter AC load
+    float loadW = (loadPct / 100.0f) * 5000.0f;
+    float dischargeW = (loadW > pvW) ? (loadW - pvW) : 0.0f;
+    if (dischargeW <= 0.0f) return battV;
+    float dischargeA = dischargeW / (battV > 30.0f ? battV : 48.0f);
+    float compV = battV + (dischargeA * 0.055f);
+    if (battV < 50.4f && compV > 50.4f) compV = 50.4f; // Clamp to 100% resting saturation
+    return compV;
+  }
+
   // Astronomical sunset estimation (minutes from midnight local time)
   static int calculateSunsetMinutes(int dayOfYear, float lat, float lon, float tzHours) {
     float gamma = 2.0f * (float)M_PI / 365.0f * (dayOfYear - 1);
@@ -166,9 +201,60 @@ public:
     return (int)sunsetLocal;
   }
 
-  void update(float pvPower, float loadPercentage, float batteryVoltage, bool isTelemetryFresh) {
+  void update(float pvPower, float loadPercentage, float batteryVoltage, bool isTelemetryFresh, float acInputVoltage = 0.0f) {
     unsigned long now = millis();
-    float soc = calculateSOC(batteryVoltage);
+    float compVoltage = getCompensatedVoltage(batteryVoltage, loadPercentage, pvPower, acInputVoltage);
+    float rawSoc = calculateSOC(compVoltage);
+
+    if (batteryVoltage <= 42.0f) {
+      _activeSoc = 0.0f;
+      _restingBaselineSoc = 0.0f;
+      _lastHeavyLoadMs = 0;
+    } else if (!_socInitialized) {
+      _socInitialized = true;
+      _restingBaselineSoc = rawSoc;
+      _activeSoc = rawSoc;
+      _lastSocUpdateMs = now;
+    } else {
+      float dtSec = (_lastSocUpdateMs > 0) ? (float)(now - _lastSocUpdateMs) / 1000.0f : 2.5f;
+      if (dtSec > 60.0f) dtSec = 60.0f;
+      _lastSocUpdateMs = now;
+
+      float loadW = (loadPercentage / 100.0f) * 5000.0f;
+      bool isOnGrid = (acInputVoltage > 50.0f);
+      float dischargeW = (!isOnGrid && loadW > pvPower) ? (loadW - pvPower) : 0.0f;
+
+      if (isOnGrid || (pvPower >= loadW && pvPower > 50.0f)) {
+        _lastHeavyLoadMs = 0;
+        _restingBaselineSoc = rawSoc;
+        _activeSoc = rawSoc;
+      } else if (dischargeW >= 1000.0f) {
+        _lastHeavyLoadMs = now;
+        if (dtSec > 0.0f) {
+          float drainedWh = (dischargeW * dtSec) / 3600.0f;
+          float deltaSoc = (drainedWh / 7200.0f) * 100.0f;
+          _activeSoc -= deltaSoc;
+          if (_activeSoc < 0.0f) _activeSoc = 0.0f;
+        }
+        // Anti-spike rule: never exceed pre-load resting baseline
+        if (_activeSoc > _restingBaselineSoc) _activeSoc = _restingBaselineSoc;
+        if (batteryVoltage <= 43.5f && rawSoc < _activeSoc) _activeSoc = rawSoc;
+      } else if (_lastHeavyLoadMs > 0 && (now - _lastHeavyLoadMs) < 120000UL) {
+        // Chemical relaxation buffer (120 seconds hold/blend)
+        float elapsedSec = (float)(now - _lastHeavyLoadMs) / 1000.0f;
+        float progress = elapsedSec / 120.0f;
+        if (progress > 1.0f) progress = 1.0f;
+        float blended = _activeSoc * (1.0f - progress) + rawSoc * progress;
+        float effectiveHold = (blended > rawSoc) ? blended : rawSoc;
+        _activeSoc = (effectiveHold < _restingBaselineSoc) ? effectiveHold : _restingBaselineSoc;
+      } else {
+        _lastHeavyLoadMs = 0;
+        _restingBaselineSoc = rawSoc;
+        _activeSoc = rawSoc;
+      }
+    }
+
+    float soc = _activeSoc;
 
     // -------------------------------------------------------------
     // Socket 1: Geyser Logic
@@ -200,8 +286,13 @@ public:
           // Geyser is currently ON -> Evaluate Cutoff Conditions
           bool trip = false;
 
+          // 0. Hardware Emergency Cutoff (raw terminal voltage hits dangerous boundary)
+          if (batteryVoltage > 0.0f && batteryVoltage <= 42.5f) {
+            trip = true;
+            state.s1_reason = "Emergency OFF: Battery critically low (<= 42.5V)";
+          }
           // 1. Absolute Emergency Overload (>85%)
-          if (loadPercentage > 85.0f) {
+          else if (loadPercentage > 85.0f) {
             trip = true;
             state.s1_reason = "Emergency OFF: Inverter load > 85%";
           }
@@ -211,24 +302,47 @@ public:
             trip = true;
             state.s1_reason = "Auto OFF: Other appliance surge (Load > 50%)";
           }
-          // 3. Battery SOC drop below cutoff threshold
+          // 3. Battery SOC drop below cutoff threshold (>45s persistence grace to prevent surge trips)
           else if (soc < config.s1_soc_cutoff_pct) {
-            trip = true;
-            state.s1_reason = "Auto OFF: Battery SOC (" + String(soc, 0) + "%) < " + String(config.s1_soc_cutoff_pct, 0) + "%";
-          }
-          // 4. Solar PV deficit (>60s persistence)
-          else if (pvPower < config.s1_pv_off_watts) {
-            if (state.s1_low_pv_start_ms == 0) {
-              state.s1_low_pv_start_ms = now;
+            if (state.s1_low_soc_start_ms == 0) {
+              state.s1_low_soc_start_ms = now;
             }
-            if ((now - state.s1_low_pv_start_ms) > 60000UL) {
+            if ((now - state.s1_low_soc_start_ms) > 45000UL) {
               trip = true;
-              state.s1_reason = "Auto OFF: Solar PV < " + String((int)config.s1_pv_off_watts) + "W for > 60s";
+              state.s1_reason = "Auto OFF: Battery SOC (" + String(soc, 0) + "%) < " + String(config.s1_soc_cutoff_pct, 0) + "% for > 45s";
             } else {
-              int remaining = 60 - (int)((now - state.s1_low_pv_start_ms) / 1000UL);
-              state.s1_reason = "Auto ON: Solar deficit grace (" + String(remaining) + "s)";
+              int remaining = 45 - (int)((now - state.s1_low_soc_start_ms) / 1000UL);
+              state.s1_reason = "Auto ON: Battery deficit grace (" + String(remaining) + "s)";
+            }
+          }
+          // 4. Solar PV deficit / Battery Surplus Buffer Check
+          else if (pvPower < config.s1_pv_off_watts) {
+            bool canBufferFromBattery = config.s1_allow_battery_surplus && (soc >= config.s1_battery_surplus_cutoff_soc);
+
+            if (canBufferFromBattery) {
+              // Battery is full/healthy enough (>= 85%) to buffer the heating without tripping
+              state.s1_low_pv_start_ms = 0;
+              state.s1_low_soc_start_ms = 0;
+              state.s1_reason = "Auto ON: Battery buffer active (" + String((int)soc) + "% >= " + String((int)config.s1_battery_surplus_cutoff_soc) + "%)";
+            } else {
+              state.s1_low_soc_start_ms = 0;
+              if (state.s1_low_pv_start_ms == 0) {
+                state.s1_low_pv_start_ms = now;
+              }
+              if ((now - state.s1_low_pv_start_ms) > 60000UL) {
+                trip = true;
+                if (config.s1_allow_battery_surplus) {
+                  state.s1_reason = "Auto OFF: Low Solar & Battery reserve limit (" + String(soc, 0) + "% < " + String(config.s1_battery_surplus_cutoff_soc, 0) + "%)";
+                } else {
+                  state.s1_reason = "Auto OFF: Solar PV < " + String((int)config.s1_pv_off_watts) + "W for > 60s";
+                }
+              } else {
+                int remaining = 60 - (int)((now - state.s1_low_pv_start_ms) / 1000UL);
+                state.s1_reason = "Auto ON: Low solar grace (" + String(remaining) + "s)";
+              }
             }
           } else {
+            state.s1_low_soc_start_ms = 0;
             state.s1_low_pv_start_ms = 0;
             state.s1_reason = "Auto ON: Solar heating active";
           }
@@ -237,8 +351,10 @@ public:
             state.s1_actual_state = false;
             state.s1_last_turn_off_ms = now;
             state.s1_low_pv_start_ms = 0;
+            state.s1_low_soc_start_ms = 0;
           }
         } else {
+          state.s1_low_soc_start_ms = 0;
           // Geyser is currently OFF -> Evaluate Turn-ON Conditions
           if (state.s1_cooldown_remaining_sec > 0) {
             state.s1_reason = "Auto OFF: Cooldown (" + String(state.s1_cooldown_remaining_sec) + "s)";
@@ -246,17 +362,27 @@ public:
             bool pvOk = (pvPower >= config.s1_pv_on_watts);
             bool loadOk = (loadPercentage < config.s1_load_max_pct);
             bool socOk = (soc >= config.s1_soc_min_pct);
+            bool surplusOk = config.s1_allow_battery_surplus && (soc >= config.s1_battery_surplus_min_soc);
 
-            if (pvOk && loadOk && socOk) {
+            // Turn ON if house load is safe AND (solar generation is sufficient OR battery has full surplus)
+            if (loadOk && ((pvOk && socOk) || surplusOk)) {
               state.s1_actual_state = true;
               state.s1_last_turn_on_ms = now;
               state.s1_low_pv_start_ms = 0;
-              state.s1_reason = "Auto ON: Solar surplus active";
+              if (surplusOk && !pvOk) {
+                state.s1_reason = "Auto ON: Battery surplus active (" + String(soc, 0) + "%)";
+              } else {
+                state.s1_reason = "Auto ON: Solar surplus active";
+              }
             } else {
-              if (!pvOk) {
-                state.s1_reason = "Auto OFF: Solar PV (" + String((int)pvPower) + "W) < " + String((int)config.s1_pv_on_watts) + "W";
-              } else if (!loadOk) {
+              if (!loadOk) {
                 state.s1_reason = "Auto OFF: Load (" + String(loadPercentage, 0) + "%) >= " + String(config.s1_load_max_pct, 0) + "%";
+              } else if (!pvOk && !surplusOk) {
+                if (config.s1_allow_battery_surplus) {
+                  state.s1_reason = "Auto OFF: Solar (" + String((int)pvPower) + "W) & Battery (" + String(soc, 0) + "% < " + String(config.s1_battery_surplus_min_soc, 0) + "%)";
+                } else {
+                  state.s1_reason = "Auto OFF: Solar PV (" + String((int)pvPower) + "W) < " + String((int)config.s1_pv_on_watts) + "W";
+                }
               } else {
                 state.s1_reason = "Auto OFF: Battery SOC (" + String(soc, 0) + "%) < " + String(config.s1_soc_min_pct, 0) + "%";
               }
@@ -375,6 +501,9 @@ public:
     if (cfgDoc["s1_soc_min"].is<float>()) config.s1_soc_min_pct = cfgDoc["s1_soc_min"].as<float>();
     if (cfgDoc["s1_soc_cutoff"].is<float>()) config.s1_soc_cutoff_pct = cfgDoc["s1_soc_cutoff"].as<float>();
     if (cfgDoc["s1_cooldown"].is<int>()) config.s1_cooldown_sec = cfgDoc["s1_cooldown"].as<int>();
+    if (cfgDoc["s1_surplus"].is<bool>()) config.s1_allow_battery_surplus = cfgDoc["s1_surplus"].as<bool>();
+    if (cfgDoc["s1_s_soc"].is<float>()) config.s1_battery_surplus_min_soc = cfgDoc["s1_s_soc"].as<float>();
+    if (cfgDoc["s1_s_cut"].is<float>()) config.s1_battery_surplus_cutoff_soc = cfgDoc["s1_s_cut"].as<float>();
     if (cfgDoc["s2_off_hour"].is<int>()) config.s2_off_hour = cfgDoc["s2_off_hour"].as<int>();
     if (cfgDoc["s2_off_min"].is<int>()) config.s2_off_min = cfgDoc["s2_off_min"].as<int>();
     if (cfgDoc["latitude"].is<float>()) config.latitude = cfgDoc["latitude"].as<float>();
@@ -402,6 +531,9 @@ public:
     cfg["s1_soc_min"] = config.s1_soc_min_pct;
     cfg["s1_soc_cutoff"] = config.s1_soc_cutoff_pct;
     cfg["s1_cooldown"] = config.s1_cooldown_sec;
+    cfg["s1_surplus"] = config.s1_allow_battery_surplus;
+    cfg["s1_s_soc"] = config.s1_battery_surplus_min_soc;
+    cfg["s1_s_cut"] = config.s1_battery_surplus_cutoff_soc;
     cfg["s2_off_hour"] = config.s2_off_hour;
     cfg["s2_off_min"] = config.s2_off_min;
   }
