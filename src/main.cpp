@@ -5,6 +5,7 @@
 #include <time.h>
 #include <ArduinoOTA.h>
 #include <TelnetStream.h>
+#include <esp_task_wdt.h>
 
 #define LOG_PRINT(x) { Serial.print(x); TelnetStream.print(x); }
 #define LOG_PRINTLN(x) { Serial.println(x); TelnetStream.println(x); }
@@ -50,10 +51,29 @@ const int FRAME_SIZE = 26;
 uint8_t buffer[FRAME_SIZE];
 int bufferIndex = 0;
 bool headerFound = false;
+bool hasReceivedFrame = false;
+unsigned long lastFrameByteMs = 0;
 
-// Watchdog and Networking Config
-unsigned long lastActivityTime = 0;
-const unsigned long WATCHDOG_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+// Watchdog and Self-Healing Networking Config
+const uint32_t WDT_TIMEOUT_SEC = 30;
+const unsigned long WIFI_CONNECT_BOOT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_RECONNECT_INTERVAL_MS = 15000;
+const unsigned long WIFI_ESCALATE_RESET_MS = 120000;       // 2 min -> full WiFi driver reset
+const unsigned long WIFI_RESTART_TIMEOUT_MS = 5 * 60 * 1000; // 5 min -> reboot ESP32
+const unsigned long FIREBASE_SESSION_RESET_MS = 90000;     // 90s -> re-init Firebase session
+const unsigned long FIREBASE_RESTART_TIMEOUT_MS = 4 * 60 * 1000; // 4 min -> reboot ESP32
+const unsigned long UART_RECOVERY_INTERVAL_MS = 30000;     // 30s without valid frame -> reset Serial2
+
+bool wasWifiConnected = false;
+bool networkServicesStarted = false;
+bool firebaseStarted = false;
+unsigned long wifiDisconnectedSince = 0;
+unsigned long lastWifiReconnectAttempt = 0;
+unsigned long lastNtpSyncAttempt = 0;
+unsigned long lastFirebaseSuccessMs = 0;
+unsigned long lastFirebaseResetMs = 0;
+unsigned long lastUartRecoveryMs = 0;
+unsigned long networkConnectedSinceMs = 0;
 
 IPAddress local_IP(192, 168, 31, 127);
 IPAddress gateway(192, 168, 31, 1);
@@ -67,10 +87,8 @@ const long  gmtOffset_sec = 19800; // +05:30
 const int   daylightOffset_sec = 0;
 
 void handleTelemetry(AsyncWebServerRequest *request) {
-  lastActivityTime = millis(); // Feed the watchdog
-
   JsonDocument doc;
-  bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
+  bool isFresh = hasReceivedFrame && ((millis() - telemetry.lastUpdateTime) < 5000);
   doc["status"] = isFresh ? "online" : "stale";
   doc["inverter_connected"] = isFresh;
 
@@ -98,7 +116,6 @@ void handleTelemetry(AsyncWebServerRequest *request) {
 }
 
 void handleGetControls(AsyncWebServerRequest *request) {
-  lastActivityTime = millis();
   JsonDocument doc;
   JsonObject root = doc.to<JsonObject>();
   controls.serializeState(root);
@@ -149,6 +166,7 @@ void pushControlsStateToFirebase(bool force = false) {
     ctrlJson.set("last_updated", (long)nowTs);
 
     if (Firebase.RTDB.setJSON(&fbdo, "/telemetry/controls/state", &ctrlJson)) {
+      lastFirebaseSuccessMs = millis();
       LOG_PRINTLN("[Firebase] Controls state pushed to /telemetry/controls/state");
     } else {
       LOG_PRINTF("[Firebase] Controls state push failed: %s\n", fbdo.errorReason().c_str());
@@ -245,6 +263,8 @@ void parseEastmanFrame() {
   telemetry.loadPercentage = loadPct;
   telemetry.pvEnergy = pvE;
   telemetry.lastUpdateTime = millis();
+  hasReceivedFrame = true;
+  lastUartRecoveryMs = telemetry.lastUpdateTime;
 
   String hexDump = "";
   for (int i = 0; i < FRAME_SIZE; i++) {
@@ -253,7 +273,6 @@ void parseEastmanFrame() {
     hexDump += h;
   }
   telemetry.rawHex = hexDump;
-  lastActivityTime = millis(); // Feed watchdog on successful frame
 
   sumPvPower += telemetry.pvPower;
   sumLoadPercentage += telemetry.loadPercentage;
@@ -281,20 +300,169 @@ void parseEastmanFrame() {
       "============================================================\n");
 }
 
-void setup() {
-  Serial.begin(115200);
-
-  // Initialize relay outputs immediately to LOW before any peripheral boots
-  controls.init();
-
+void initSerial2() {
+  Serial2.end();
+  delay(20);
   // Official Eastman Smart Max 6100 Docklight baud rate is 115200, 8-N-1!
   pinMode(TXD2, OUTPUT);
   digitalWrite(TXD2, HIGH);
   Serial2.setRxBufferSize(2048); // Expand hardware FIFO to 2KB to prevent drops during network operations
   Serial2.begin(115200, SERIAL_8N1, RXD2, TXD2);
   while (Serial2.available()) {
-    Serial2.read(); // Flush any startup garbage
+    Serial2.read(); // Flush any startup/transient garbage
   }
+  bufferIndex = 0;
+  headerFound = false;
+}
+
+void configureAndBeginWiFi(bool fullDriverReset = false) {
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
+  if (fullDriverReset) {
+    WiFi.disconnect(true, true);
+    delay(100);
+    WiFi.mode(WIFI_STA);
+  }
+  WiFi.setAutoReconnect(true);
+  WiFi.setSleep(false); // Prevent modem sleep drops & static IP packet loss
+  if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
+    Serial.println("[WiFi] STA Failed to configure");
+  }
+  WiFi.begin(ssid, password);
+}
+
+void ensureNetworkServicesStarted() {
+  if (!networkServicesStarted) {
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    lastNtpSyncAttempt = millis();
+
+    // OTA Setup
+    ArduinoOTA.setHostname("eastman-inverter");
+    ArduinoOTA.onStart([]() {
+      esp_task_wdt_reset();
+      Serial.println("\n[OTA] Start updating");
+    });
+    ArduinoOTA.onEnd([]() {
+      esp_task_wdt_reset();
+      Serial.println("\n[OTA] End");
+    });
+    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
+      esp_task_wdt_reset();
+      if (total > 0) {
+        Serial.printf("[OTA] Progress: %u%%\r", (progress / (total / 100)));
+      }
+    });
+    ArduinoOTA.onError([](ota_error_t error) {
+      esp_task_wdt_reset();
+      Serial.printf("[OTA] Error[%u]: ", error);
+    });
+    ArduinoOTA.begin();
+    TelnetStream.begin();
+    networkServicesStarted = true;
+    Serial.println("OTA & Telnet Ready");
+  }
+
+  if (!firebaseStarted) {
+    config.api_key = FIREBASE_API_KEY;
+    config.database_url = FIREBASE_DATABASE_URL;
+    auth.user.email = FIREBASE_USER_EMAIL;
+    auth.user.password = FIREBASE_USER_PASSWORD;
+    config.token_status_callback = tokenStatusCallback;
+    config.timeout.socketConnection = 4000; // Bound SSL/TCP connect timeout to 4s
+    config.timeout.serverResponse = 4000;   // Bound server response timeout to 4s
+    config.timeout.networkReconnect = 10000;
+
+    Firebase.begin(&config, &auth);
+    Firebase.reconnectNetwork(true);
+    firebaseStarted = true;
+    lastFirebaseSuccessMs = millis();
+    lastFirebaseResetMs = millis();
+    Serial.println("Firebase client initialized");
+  }
+}
+
+void maintainNetworkAndSelfHeal() {
+  unsigned long now = millis();
+  wl_status_t wifiStatus = WiFi.status();
+
+  if (wifiStatus == WL_CONNECTED) {
+    if (!wasWifiConnected) {
+      wasWifiConnected = true;
+      wifiDisconnectedSince = 0;
+      networkConnectedSinceMs = now;
+      lastFirebaseSuccessMs = now;
+      lastFirebaseResetMs = now;
+      LOG_PRINTF("[WiFi] Connected! IP: %s | RSSI: %d dBm\n",
+                 WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      ensureNetworkServicesStarted();
+    }
+
+    // Retry NTP sync periodically if wall-clock time is not yet synced
+    if (time(nullptr) < 1700000000L && (now - lastNtpSyncAttempt > 30000)) {
+      lastNtpSyncAttempt = now;
+      configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+      LOG_PRINTLN("[NTP] Retrying time sync...");
+    }
+
+    // Firebase session watchdog while Wi-Fi is healthy
+    if (firebaseStarted) {
+      unsigned long fbDownMs = now - lastFirebaseSuccessMs;
+      if (fbDownMs > FIREBASE_RESTART_TIMEOUT_MS) {
+        LOG_PRINTLN("[SELF-HEAL] Firebase unresponsive > 4 min with WiFi up. Restarting ESP32...");
+        delay(500);
+        ESP.restart();
+      } else if (fbDownMs > FIREBASE_SESSION_RESET_MS &&
+                 (now - lastFirebaseResetMs > FIREBASE_SESSION_RESET_MS)) {
+        lastFirebaseResetMs = now;
+        LOG_PRINTLN("[SELF-HEAL] Resetting stalled Firebase session...");
+        fbdo.clear();
+        fbdoCmd.clear();
+        Firebase.reset(&config);
+        Firebase.begin(&config, &auth);
+        esp_task_wdt_reset();
+      }
+    }
+  } else {
+    if (wasWifiConnected) {
+      wasWifiConnected = false;
+      wifiDisconnectedSince = now;
+      lastWifiReconnectAttempt = 0;
+      Serial.println("[WiFi] Disconnected! Starting auto-recovery...");
+    } else if (wifiDisconnectedSince == 0) {
+      wifiDisconnectedSince = now;
+    }
+
+    unsigned long disconnectedFor = now - wifiDisconnectedSince;
+
+    if (disconnectedFor > WIFI_RESTART_TIMEOUT_MS) {
+      Serial.println("[SELF-HEAL] WiFi disconnected > 5 min. Rebooting ESP32 to reset RF...");
+      delay(500);
+      ESP.restart();
+    }
+
+    if (lastWifiReconnectAttempt == 0 ||
+        (now - lastWifiReconnectAttempt > WIFI_RECONNECT_INTERVAL_MS)) {
+      lastWifiReconnectAttempt = now;
+      bool escalate = (disconnectedFor > WIFI_ESCALATE_RESET_MS);
+      Serial.printf("[WiFi] Reconnect attempt (down %lus, fullReset=%d)...\n",
+                    disconnectedFor / 1000UL, escalate ? 1 : 0);
+      configureAndBeginWiFi(escalate);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Enable hardware Task Watchdog (30s panic reset if any loop/setup task hangs)
+  esp_task_wdt_init(WDT_TIMEOUT_SEC, true);
+  esp_task_wdt_add(NULL);
+
+  // Initialize relay outputs immediately to LOW before any peripheral boots
+  controls.init();
+
+  initSerial2();
+  lastUartRecoveryMs = millis();
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
@@ -303,45 +471,31 @@ void setup() {
   Serial.println("   EASTMAN SMART MAX 6100 - 115200 BAUD RECEIVER   ");
   Serial.println("==================================================");
 
-  Serial.printf("Connecting to WiFi: %s\n", ssid);
-  if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
-    Serial.println("STA Failed to configure");
-  }
-  WiFi.begin(ssid, password);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(400);
+  Serial.printf("Connecting to WiFi: %s (non-blocking boot)\n", ssid);
+  configureAndBeginWiFi(false);
+
+  unsigned long wifiWaitStart = millis();
+  while (WiFi.status() != WL_CONNECTED &&
+         (millis() - wifiWaitStart) < WIFI_CONNECT_BOOT_TIMEOUT_MS) {
+    esp_task_wdt_reset();
+    delay(250);
     Serial.print(".");
   }
   Serial.println();
-  Serial.println("WiFi connected!");
-  Serial.print("IP Address: http://");
-  Serial.println(WiFi.localIP());
 
-  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-
-  // OTA Setup
-  ArduinoOTA.setHostname("eastman-inverter");
-  ArduinoOTA.onStart([]() { Serial.println("\n[OTA] Start updating"); });
-  ArduinoOTA.onEnd([]() { Serial.println("\n[OTA] End"); });
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    Serial.printf("[OTA] Progress: %u%%\r", (progress / (total / 100)));
-  });
-  ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("[OTA] Error[%u]: ", error);
-  });
-  ArduinoOTA.begin();
-  TelnetStream.begin();
-  Serial.println("OTA & Telnet Ready");
-
-  // Firebase Setup
-  config.api_key = FIREBASE_API_KEY;
-  config.database_url = FIREBASE_DATABASE_URL;
-  auth.user.email = FIREBASE_USER_EMAIL;
-  auth.user.password = FIREBASE_USER_PASSWORD;
-  config.token_status_callback = tokenStatusCallback;
-
-  Firebase.begin(&config, &auth);
-  Firebase.reconnectWiFi(true);
+  if (WiFi.status() == WL_CONNECTED) {
+    wasWifiConnected = true;
+    networkConnectedSinceMs = millis();
+    Serial.println("WiFi connected!");
+    Serial.print("IP Address: http://");
+    Serial.println(WiFi.localIP());
+    ensureNetworkServicesStarted();
+  } else {
+    wasWifiConnected = false;
+    wifiDisconnectedSince = millis();
+    lastWifiReconnectAttempt = millis();
+    Serial.println("[WiFi] Router not ready at boot. Continuing offline & retrying in loop()...");
+  }
 
   server.on("/telemetry", HTTP_GET, handleTelemetry);
   server.on("/controls", HTTP_GET, handleGetControls);
@@ -349,7 +503,6 @@ void setup() {
       "/controls", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL,
       [](AsyncWebServerRequest *request, uint8_t *data, size_t len,
          size_t index, size_t total) {
-        lastActivityTime = millis();
         JsonDocument doc;
         DeserializationError err = deserializeJson(doc, data, len);
         if (!err) {
@@ -380,38 +533,51 @@ void setup() {
 }
 
 void loop() {
-  ArduinoOTA.handle();
+  esp_task_wdt_reset(); // Feed hardware watchdog on every main loop pass
 
-  if (millis() - lastActivityTime > WATCHDOG_TIMEOUT_MS) {
-    LOG_PRINTLN("\n[WATCHDOG] No activity for 5 minutes. Restarting...");
-    delay(1000);
-    ESP.restart();
+  maintainNetworkAndSelfHeal();
+
+  if (networkServicesStarted && WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
   }
 
-  bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
+  bool isFresh = hasReceivedFrame && ((millis() - telemetry.lastUpdateTime) < 5000);
   controls.update(telemetry.pvPower, telemetry.loadPercentage,
                   telemetry.batteryVoltage, isFresh, telemetry.acInputVoltage);
+
+  // UART self-healing: re-initialize Serial2 if no valid inverter frame arrives for 30s
+  if ((!hasReceivedFrame && (millis() - lastUartRecoveryMs > UART_RECOVERY_INTERVAL_MS)) ||
+      (hasReceivedFrame && (millis() - telemetry.lastUpdateTime > UART_RECOVERY_INTERVAL_MS) &&
+       (millis() - lastUartRecoveryMs > UART_RECOVERY_INTERVAL_MS))) {
+    lastUartRecoveryMs = millis();
+    LOG_PRINTLN("[SELF-HEAL] No valid inverter frame for 30s. Re-initializing Serial2...");
+    initSerial2();
+  }
 
   // Blink blue LED every 30 seconds if all systems are nominal (WiFi, Firebase, and Inverter data)
   static unsigned long lastBlinkTime = 0;
   if (millis() - lastBlinkTime > 30000) {
     lastBlinkTime = millis();
-    if (isFresh && WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+    if (isFresh && WiFi.status() == WL_CONNECTED && firebaseStarted && Firebase.ready()) {
       digitalWrite(LED_PIN, HIGH);
       delay(50);
       digitalWrite(LED_PIN, LOW);
     }
   }
 
-  // server.handleClient(); is not needed for AsyncWebServer
-
-  if (Firebase.ready() &&
+  // Only interact with Firebase when WiFi is genuinely connected
+  if (WiFi.status() == WL_CONNECTED && firebaseStarted && Firebase.ready() &&
       (millis() - lastFirebaseUpdate > 2500)) { // 2.5 seconds interval
     lastFirebaseUpdate = millis();
+    esp_task_wdt_reset();
+
+    time_t nowTs;
+    time(&nowTs);
 
     FirebaseJson json;
     json.set("status", isFresh ? "online" : "stale");
     json.set("inverter_connected", isFresh);
+    json.set("last_updated", (long)nowTs);
     json.set("data/batteryVoltage", telemetry.batteryVoltage);
     json.set("data/batteryCurrent", telemetry.batteryCurrent);
     json.set("data/pvVoltage", telemetry.pvVoltage);
@@ -428,21 +594,25 @@ void loop() {
     json.set("data/lastUpdateMs", millis() - telemetry.lastUpdateTime);
 
     if (Firebase.RTDB.setJSON(&fbdo, "/telemetry/live", &json)) {
+      lastFirebaseSuccessMs = millis();
       LOG_PRINTLN("[Firebase] Push successful");
+      // Push controls state to /telemetry/controls/state (smart filter: on change or 30s heartbeat)
+      // Slashes write counts by >90% without losing instant reactivity
+      pushControlsStateToFirebase(false);
     } else {
       LOG_PRINTF("[Firebase] Push failed: %s\n", fbdo.errorReason().c_str());
     }
-
-    // Push controls state to /telemetry/controls/state (smart filter: on change or 30s heartbeat)
-    // Slashes write counts by >90% without losing instant reactivity
-    pushControlsStateToFirebase(false);
+    esp_task_wdt_reset();
   }
 
   // Check for incoming App commands via Firebase under /telemetry/controls/commands
   static unsigned long lastCmdCheck = 0;
-  if (Firebase.ready() && (millis() - lastCmdCheck > 2500)) {
+  if (WiFi.status() == WL_CONNECTED && firebaseStarted && Firebase.ready() &&
+      (millis() - lastCmdCheck > 2500)) {
     lastCmdCheck = millis();
+    esp_task_wdt_reset();
     if (Firebase.RTDB.getJSON(&fbdoCmd, "/telemetry/controls/commands")) {
+      lastFirebaseSuccessMs = millis();
       if (fbdoCmd.dataType() == "json") {
         FirebaseJson &cmdJson = fbdoCmd.jsonObject();
         FirebaseJsonData result;
@@ -470,13 +640,17 @@ void loop() {
         }
       }
     }
+    esp_task_wdt_reset();
   }
 
   // Sync automation threshold config from Firebase every 60 seconds (1 read / min)
   static unsigned long lastConfigCheck = 0;
-  if (Firebase.ready() && (millis() - lastConfigCheck > 60000)) {
+  if (WiFi.status() == WL_CONNECTED && firebaseStarted && Firebase.ready() &&
+      (millis() - lastConfigCheck > 60000)) {
     lastConfigCheck = millis();
+    esp_task_wdt_reset();
     if (Firebase.RTDB.getJSON(&fbdoCmd, "/telemetry/controls/config")) {
+      lastFirebaseSuccessMs = millis();
       if (fbdoCmd.dataType() == "json") {
         FirebaseJson &cfgJson = fbdoCmd.jsonObject();
         String cfgStr;
@@ -489,14 +663,16 @@ void loop() {
         }
       }
     }
+    esp_task_wdt_reset();
   }
 
   // --- Historical Data Logging (30-day circular buffer) ---
   static unsigned long lastHistoryUpdate = millis(); // Start timer now, don't push on boot
   
-  if (Firebase.ready() && (millis() - lastHistoryUpdate > 300000)) {
+  if (WiFi.status() == WL_CONNECTED && firebaseStarted && Firebase.ready() &&
+      (millis() - lastHistoryUpdate > 300000)) {
     // Only attempt to push if we have fresh telemetry data
-    if (millis() - telemetry.lastUpdateTime < 10000 && historySampleCount > 0) {
+    if (hasReceivedFrame && (millis() - telemetry.lastUpdateTime < 10000) && historySampleCount > 0) {
       struct tm timeinfo;
       if (getLocalTime(&timeinfo, 10)) { // Don't block for long
         lastHistoryUpdate = millis();
@@ -527,6 +703,7 @@ void loop() {
         snprintf(path, sizeof(path), "/telemetry/history/day_%d/slot_%d", dayOfMonth, timeSlot);
 
         if (Firebase.RTDB.setJSON(&fbdo, path, &historyJson)) {
+          lastFirebaseSuccessMs = millis();
           LOG_PRINTF("[History] Successfully pushed to %s\n", path);
         } else {
           LOG_PRINTF("[History] Failed to push to %s: %s\n", path, fbdo.errorReason().c_str());
@@ -545,12 +722,12 @@ void loop() {
 
   if (millis() - lastDiagTime > 3000) {
     lastDiagTime = millis();
-    bool isFresh = (millis() - telemetry.lastUpdateTime) < 5000;
     int rxState = digitalRead(RXD2);
     LOG_PRINTF(
-        "\n[STATUS 115200] Pin %d (RX): %s | Status: %s | Total bytes: %d\n",
+        "\n[STATUS 115200] Pin %d (RX): %s | Status: %s | WiFi: %s | Total bytes: %d\n",
         RXD2, rxState ? "HIGH" : "LOW",
         isFresh ? "ONLINE (DATA STREAMING)" : "WAITING FOR 0xFFFF FRAME",
+        (WiFi.status() == WL_CONNECTED) ? "CONNECTED" : "DISCONNECTED",
         totalBytes);
   }
 
@@ -564,6 +741,13 @@ void loop() {
     }
     Serial.printf("%02X ", b);
     lastByteTime = now;
+
+    // Reset partial frame if >100ms elapsed since previous frame byte (26 bytes take ~2.3ms at 115200)
+    if (headerFound && (now - lastFrameByteMs > 100)) {
+      bufferIndex = 0;
+      headerFound = false;
+    }
+    lastFrameByteMs = now;
 
     // Detect 0xFFFF header
     if (!headerFound) {
