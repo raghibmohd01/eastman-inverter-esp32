@@ -543,7 +543,8 @@ void loop() {
 
   bool isFresh = hasReceivedFrame && ((millis() - telemetry.lastUpdateTime) < 5000);
   controls.update(telemetry.pvPower, telemetry.loadPercentage,
-                  telemetry.batteryVoltage, isFresh, telemetry.acInputVoltage);
+                  telemetry.batteryVoltage, isFresh, telemetry.acInputVoltage,
+                  telemetry.batteryCurrent);
 
   // UART self-healing: re-initialize Serial2 if no valid inverter frame arrives for 30s
   if ((!hasReceivedFrame && (millis() - lastUartRecoveryMs > UART_RECOVERY_INTERVAL_MS)) ||
